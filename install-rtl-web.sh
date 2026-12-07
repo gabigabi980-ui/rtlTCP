@@ -7,6 +7,8 @@
 #   - change sample rate, gain, ppm, bias-tee, address, port and dongle
 #   - start, stop and restart rtl_tcp, and turn start-at-boot on or off
 #   - read and clear the rtl_tcp log
+#   - manage Wi-Fi networks (scan, add, remove, switch, country)
+#   - restart or shut down the Pi
 #
 # Usage (as root):
 #   sh install-rtl-web.sh [options]
@@ -16,10 +18,11 @@
 #   --address ADDR      Address the web page listens on (default: 0.0.0.0)
 #   --user NAME         Login user name                 (default: admin)
 #   --reset-password    Ask for a new password even if one is already set
+#   --no-wifi           Don't set up wpa_supplicant for Wi-Fi management
 #   --uninstall         Remove the web page and its service
 #   -h, --help          Show this help
 #
-# Only Python 3 is installed (from apk); no other packages are needed.
+# Installs Python 3, plus wpa_supplicant if the Pi has a Wi-Fi adapter.
 
 set -eu
 
@@ -32,6 +35,7 @@ WEB_PORT="8080"
 WEB_ADDR="0.0.0.0"
 WEB_USER="admin"
 RESET_PW=0
+NO_WIFI=0
 UNINSTALL=0
 
 APP_DIR="/usr/local/lib/rtl-web"
@@ -54,6 +58,7 @@ while [ $# -gt 0 ]; do
         --address)        need_val "$@"; WEB_ADDR="$2"; shift 2 ;;
         --user)           need_val "$@"; WEB_USER="$2"; shift 2 ;;
         --reset-password) RESET_PW=1; shift ;;
+        --no-wifi)        NO_WIFI=1; shift ;;
         --uninstall)      UNINSTALL=1; shift ;;
         -h|--help)        usage ;;
         *)                die "Unknown option: $1 (use --help)" ;;
@@ -100,7 +105,38 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 ok "Python: $(python3 --version 2>&1)"
 
-# ---------- 2. app ----------
+# ---------- 2. Wi-Fi support ----------
+WIFI_IF=""
+for d in /sys/class/net/*; do
+    if [ -d "$d/wireless" ] || [ -d "$d/phy80211" ]; then WIFI_IF="${d##*/}"; break; fi
+done
+WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
+if [ "$NO_WIFI" -eq 1 ]; then
+    info "Skipping Wi-Fi setup (--no-wifi)"
+elif [ -z "$WIFI_IF" ]; then
+    warn "No Wi-Fi adapter found; the Wi-Fi section of the page will be empty."
+else
+    info "Setting up Wi-Fi management on $WIFI_IF..."
+    command -v wpa_cli >/dev/null 2>&1 || { apk update; apk add wpa_supplicant; }
+    mkdir -p /etc/wpa_supplicant
+    if [ ! -f "$WPA_CONF" ]; then
+        printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n' > "$WPA_CONF"
+    elif ! grep -q '^[[:space:]]*ctrl_interface=' "$WPA_CONF"; then
+        sed -i '1i ctrl_interface=/var/run/wpa_supplicant' "$WPA_CONF"
+    fi
+    chmod 0600 "$WPA_CONF"
+    rc-update add wpa_supplicant boot >/dev/null 2>&1 || true
+    rc-service wpa_supplicant status >/dev/null 2>&1 || rc-service wpa_supplicant start || \
+        warn "wpa_supplicant didn't start yet; it will start once a network is saved or after a reboot."
+    if [ -f /etc/network/interfaces ] && ! grep -q "^[[:space:]]*iface[[:space:]]\+$WIFI_IF[[:space:]]" /etc/network/interfaces; then
+        printf '\nauto %s\niface %s inet dhcp\n' "$WIFI_IF" "$WIFI_IF" >> /etc/network/interfaces
+        info "Added $WIFI_IF (DHCP) to /etc/network/interfaces"
+        ifup "$WIFI_IF" >/dev/null 2>&1 &
+    fi
+    ok "Wi-Fi management ready ($WPA_CONF)"
+fi
+
+# ---------- 3. app ----------
 info "Installing web app to $APP_FILE..."
 mkdir -p "$APP_DIR"
 cat > "$APP_FILE" <<'RTLWEB_PY_EOF'
@@ -491,6 +527,351 @@ def local_ips():
     return ips
 
 
+# --------------------------------------------------------------------------- #
+# Wi-Fi (wpa_supplicant)
+# --------------------------------------------------------------------------- #
+WPA_CONF = os.environ.get("RTL_WPA_CONF", "/etc/wpa_supplicant/wpa_supplicant.conf")
+SYSFS_NET = os.environ.get("RTL_SYSFS_NET", "/sys/class/net")
+_wifi_lock = threading.Lock()
+
+
+def wifi_iface():
+    for path in sorted(glob.glob(os.path.join(SYSFS_NET, "*"))):
+        if os.path.isdir(os.path.join(path, "wireless")) or os.path.isdir(os.path.join(path, "phy80211")):
+            return os.path.basename(path)
+    return None
+
+
+def wpa_cli(iface, *args, timeout=10):
+    return run(["wpa_cli", "-i", iface] + list(args), timeout=timeout)
+
+
+def _decode_wpa_ssid(raw):
+    """Decode an SSID as printed by wpa_cli (uses \\xNN escapes)."""
+    try:
+        data = raw.encode("latin-1").decode("unicode_escape").encode("latin-1")
+        return data.decode("utf-8", "replace")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return raw
+
+
+def _conf_value_to_ssid(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    if re.fullmatch(r"[0-9a-fA-F]+", value or "x") and len(value) % 2 == 0:
+        try:
+            return bytes.fromhex(value).decode("utf-8", "replace")
+        except ValueError:
+            pass
+    return value
+
+
+def _ssid_to_conf_value(ssid):
+    if re.fullmatch(r'[\x20-\x7e]+', ssid) and '"' not in ssid:
+        return '"{}"'.format(ssid)
+    return ssid.encode("utf-8").hex()
+
+
+def read_wpa_conf():
+    """Parse wpa_supplicant.conf into (globals, networks).
+    globals:  list of raw lines outside network blocks
+    networks: list of lists of [key, value] (key None = comment/blank line)"""
+    globs, nets, block = [], [], None
+    try:
+        with open(WPA_CONF) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        s = line.strip()
+        if block is None:
+            if re.match(r"^network\s*=\s*\{", s):
+                block = []
+            else:
+                globs.append(line)
+        elif s == "}":
+            nets.append(block)
+            block = None
+        else:
+            k, eq, v = s.partition("=")
+            block.append([k.strip(), v] if eq and not s.startswith("#") else [None, s])
+    if block is not None:
+        nets.append(block)
+    return globs, nets
+
+
+def write_wpa_conf(globs, nets):
+    # make sure wpa_cli can talk to wpa_supplicant
+    if not any(l.strip().startswith("ctrl_interface=") for l in globs):
+        globs.insert(0, "ctrl_interface=/var/run/wpa_supplicant")
+    while globs and not globs[-1].strip():
+        globs.pop()
+    out = list(globs) + [""]
+    for net in nets:
+        out.append("network={")
+        for k, v in net:
+            out.append("\t" + (v if k is None else "{}={}".format(k, v)))
+        out.append("}")
+        out.append("")
+    os.makedirs(os.path.dirname(WPA_CONF), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(WPA_CONF), prefix=".wpa.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(out))
+        os.chmod(tmp, 0o600)   # contains Wi-Fi keys
+        os.replace(tmp, WPA_CONF)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _net_get(net, key, default=None):
+    for k, v in net:
+        if k == key:
+            return v
+    return default
+
+
+def _net_set(net, key, value):
+    for item in net:
+        if item[0] == key:
+            item[1] = value
+            return
+    net.append([key, value])
+
+
+def _net_del(net, key):
+    net[:] = [item for item in net if item[0] != key]
+
+
+def _net_security(net):
+    km = (_net_get(net, "key_mgmt") or "").upper()
+    if "EAP" in km:
+        return "Enterprise"
+    if km == "NONE":
+        return "WEP" if _net_get(net, "wep_key0") else "Open"
+    if "SAE" in km and "WPA-PSK" not in km:
+        return "WPA3"
+    if _net_get(net, "psk") or _net_get(net, "sae_password") or not km or "PSK" in km:
+        return "WPA" if (_net_get(net, "psk") or "PSK" in km) else "Open"
+    return km
+
+
+def wifi_status():
+    iface = wifi_iface()
+    info = {"available": bool(iface), "iface": iface, "running": False, "status": {},
+            "country": None, "networks": [], "conf_file": WPA_CONF,
+            "wpa_cli": shutil_which("wpa_cli") is not None}
+    globs, nets = read_wpa_conf()
+    for line in globs:
+        if line.strip().startswith("country="):
+            info["country"] = line.split("=", 1)[1].strip().strip('"')
+    current_ssid = None
+    if iface and info["wpa_cli"]:
+        rc, out = wpa_cli(iface, "status", timeout=5)
+        if rc == 0 and "wpa_state=" in out:
+            info["running"] = True
+            st = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+            current_ssid = _decode_wpa_ssid(st["ssid"]) if "ssid" in st else None
+            info["status"] = {"state": st.get("wpa_state"), "ssid": current_ssid,
+                              "bssid": st.get("bssid"), "freq": st.get("freq"),
+                              "ip": st.get("ip_address"), "security": st.get("key_mgmt")}
+            rc2, sig = wpa_cli(iface, "signal_poll", timeout=5)
+            m = re.search(r"RSSI=(-?\d+)", sig) if rc2 == 0 else None
+            if m:
+                info["status"]["signal"] = int(m.group(1))
+    if info["status"].get("state") != "COMPLETED":
+        current_ssid = None
+    for i, net in enumerate(nets):
+        ssid = _conf_value_to_ssid(_net_get(net, "ssid", '""'))
+        try:
+            prio = int(_net_get(net, "priority", "0"))
+        except ValueError:
+            prio = 0
+        info["networks"].append({
+            "id": i, "ssid": ssid, "security": _net_security(net), "priority": prio,
+            "hidden": _net_get(net, "scan_ssid") == "1",
+            "disabled": _net_get(net, "disabled") == "1",
+            "current": ssid == current_ssid,
+        })
+    return info
+
+
+def shutil_which(cmd):
+    import shutil
+    return shutil.which(cmd)
+
+
+def wifi_scan():
+    iface = wifi_iface()
+    if not iface:
+        raise ValueError("No Wi-Fi adapter found")
+    rc, out = wpa_cli(iface, "scan", timeout=10)
+    if rc != 0:
+        raise ValueError("Scan failed. Is wpa_supplicant running? " + out)
+    time.sleep(4)
+    rc, out = wpa_cli(iface, "scan_results", timeout=10)
+    if rc != 0:
+        raise ValueError("Couldn't read scan results: " + out)
+    best = {}
+    for line in out.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 5 or not parts[4]:
+            continue
+        bssid, freq, signal, flags, ssid = parts[0], parts[1], parts[2], parts[3], _decode_wpa_ssid(parts[4])
+        if "\x00" in ssid:
+            continue
+        try:
+            signal = int(signal)
+            freq = int(freq)
+        except ValueError:
+            continue
+        if "EAP" in flags:
+            sec = "Enterprise"
+        elif "SAE" in flags and "PSK" not in flags:
+            sec = "WPA3"
+        elif "WPA" in flags or "RSN" in flags:
+            sec = "WPA"
+        elif "WEP" in flags:
+            sec = "WEP"
+        else:
+            sec = "Open"
+        if ssid not in best or signal > best[ssid]["signal"]:
+            best[ssid] = {"ssid": ssid, "signal": signal, "freq": freq, "security": sec,
+                          "band": "5 GHz" if freq > 4900 else "2.4 GHz"}
+    return sorted(best.values(), key=lambda n: -n["signal"])
+
+
+def wifi_apply():
+    """Make wpa_supplicant re-read its config. Returns (ok, message)."""
+    iface = wifi_iface()
+    msg = "Wi-Fi settings saved"
+    ok = True
+    if iface and shutil_which("wpa_cli"):
+        rc, out = wpa_cli(iface, "reconfigure", timeout=15)
+        if rc != 0 or "FAIL" in out:
+            rc, out = run(["rc-service", "wpa_supplicant", "restart"], timeout=45)
+            ok = rc == 0
+            if not ok:
+                msg += ", but wpa_supplicant couldn't be restarted: " + out
+    extra = lbu_commit()
+    if extra:
+        msg += ". " + extra
+    return ok, msg
+
+
+def validate_wifi(data):
+    ssid = str(data.get("ssid", ""))
+    if not ssid.strip():
+        raise ValueError("Enter the network name (SSID)")
+    if len(ssid.encode("utf-8")) > 32:
+        raise ValueError("Network name is longer than 32 bytes")
+    if any(ord(c) < 32 for c in ssid):
+        raise ValueError("Network name contains control characters")
+    pw = str(data.get("password", ""))
+    keep = bool(data.get("keep_password"))
+    if pw and not keep:
+        if re.fullmatch(r"[0-9a-fA-F]{64}", pw):
+            pass
+        elif not 8 <= len(pw) <= 63 or not re.fullmatch(r"[\x20-\x7e]+", pw):
+            raise ValueError("Wi-Fi password must be 8-63 characters (letters, digits, symbols)")
+    try:
+        prio = int(data.get("priority", 0) or 0)
+    except ValueError:
+        raise ValueError("Priority must be a whole number")
+    return ssid, pw, keep, bool(data.get("hidden")), max(0, min(1000, prio))
+
+
+def wifi_save_network(data):
+    ssid, pw, keep, hidden, prio = validate_wifi(data)
+    with _wifi_lock:
+        globs, nets = read_wpa_conf()
+        target = None
+        for net in nets:
+            if _conf_value_to_ssid(_net_get(net, "ssid", '""')) == ssid:
+                target = net
+                break
+        if target is None:
+            target = []
+            nets.append(target)
+        _net_set(target, "ssid", _ssid_to_conf_value(ssid))
+        if not keep:
+            for k in ("psk", "key_mgmt", "sae_password", "wep_key0", "wep_tx_keyidx", "ieee80211w"):
+                _net_del(target, k)
+            if pw:
+                psk = pw.lower() if re.fullmatch(r"[0-9a-fA-F]{64}", pw) else \
+                    hashlib.pbkdf2_hmac("sha1", pw.encode(), ssid.encode("utf-8"), 4096, 32).hex()
+                _net_set(target, "psk", psk)   # stored as a hash, not the plain password
+                _net_set(target, "key_mgmt", "WPA-PSK")
+            else:
+                _net_set(target, "key_mgmt", "NONE")
+        if hidden:
+            _net_set(target, "scan_ssid", "1")
+        else:
+            _net_del(target, "scan_ssid")
+        _net_del(target, "disabled")
+        _net_set(target, "priority", str(prio))
+        write_wpa_conf(globs, nets)
+    return wifi_apply()
+
+
+def wifi_remove(net_id):
+    with _wifi_lock:
+        globs, nets = read_wpa_conf()
+        if not 0 <= net_id < len(nets):
+            raise ValueError("Network not found")
+        del nets[net_id]
+        write_wpa_conf(globs, nets)
+    return wifi_apply()
+
+
+def wifi_connect(net_id):
+    """Give a saved network the highest priority and switch to it."""
+    with _wifi_lock:
+        globs, nets = read_wpa_conf()
+        if not 0 <= net_id < len(nets):
+            raise ValueError("Network not found")
+        top = 0
+        for net in nets:
+            try:
+                top = max(top, int(_net_get(net, "priority", "0")))
+            except ValueError:
+                pass
+        _net_set(nets[net_id], "priority", str(top + 1))
+        _net_del(nets[net_id], "disabled")
+        write_wpa_conf(globs, nets)
+    ok, msg = wifi_apply()
+    iface = wifi_iface()
+    if ok and iface:
+        # Network ids in the running wpa_supplicant match the order in the file
+        wpa_cli(iface, "select_network", str(net_id))
+        wpa_cli(iface, "enable_network", "all")
+        msg = "Switching to the network"
+    return ok, msg
+
+
+def wifi_set_country(code):
+    code = str(code or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", code):
+        raise ValueError("Country must be a 2-letter code, e.g. US or PR")
+    with _wifi_lock:
+        globs, nets = read_wpa_conf()
+        globs = [l for l in globs if not l.strip().startswith("country=")]
+        idx = next((i + 1 for i, l in enumerate(globs) if l.strip().startswith("ctrl_interface=")), 0)
+        globs.insert(idx, "country=" + code)
+        write_wpa_conf(globs, nets)
+    return wifi_apply()
+
+
+def power_action(action):
+    cmd = {"reboot": "reboot", "poweroff": "poweroff"}[action]
+    # Answer the browser first, then act a moment later
+    subprocess.Popen(["sh", "-c", "sleep 2; " + cmd], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def full_status():
     state, raw = service_state()
     lines = tail_lines(LOG_FILE, 400)
@@ -590,6 +971,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, APP_JS, "application/javascript; charset=utf-8")
         elif url.path == "/api/status":
             self.send_json(200, full_status())
+        elif url.path == "/api/wifi":
+            info = wifi_status()
+            local_ip = self.connection.getsockname()[0].replace("::ffff:", "")
+            info["via_wifi"] = bool(info["status"].get("ip")) and info["status"].get("ip") == local_ip
+            self.send_json(200, info)
         elif url.path == "/api/log":
             q = parse_qs(url.query)
             try:
@@ -618,6 +1004,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.post_service(data)
             if path == "/api/log/clear":
                 return self.post_clear_log()
+            if path == "/api/system":
+                return self.post_system(data)
+            if path.startswith("/api/wifi/"):
+                return self.post_wifi(path[len("/api/wifi/"):], data)
+        except ValueError as e:
+            return self.send_json(400, {"error": str(e)})
         except OSError as e:
             return self.send_json(500, {"error": "System error: {}".format(e)})
         self.send_json(404, {"error": "Not found"})
@@ -657,6 +1049,34 @@ class Handler(BaseHTTPRequestHandler):
         else:
             return self.send_json(400, {"error": "Unknown action"})
         self.send_json(200 if rc == 0 else 500, {"ok": rc == 0, "message": msg})
+
+    def post_system(self, data):
+        action = data.get("action")
+        if action not in ("reboot", "poweroff"):
+            return self.send_json(400, {"error": "Unknown action"})
+        self.send_json(200, {"ok": True, "message": "Restarting the Pi…" if action == "reboot"
+                             else "Shutting down the Pi…"})
+        power_action(action)
+
+    def post_wifi(self, what, data):
+        def net_id():
+            try:
+                return int(data.get("id"))
+            except (TypeError, ValueError):
+                raise ValueError("Missing network id")
+        if what == "scan":
+            return self.send_json(200, {"ok": True, "results": wifi_scan()})
+        if what == "network":
+            ok, msg = wifi_save_network(data)
+        elif what == "remove":
+            ok, msg = wifi_remove(net_id())
+        elif what == "connect":
+            ok, msg = wifi_connect(net_id())
+        elif what == "country":
+            ok, msg = wifi_set_country(data.get("country"))
+        else:
+            return self.send_json(404, {"error": "Not found"})
+        self.send_json(200 if ok else 500, {"ok": ok, "message": msg})
 
     def post_clear_log(self):
         if os.path.exists(LOG_FILE):
@@ -719,6 +1139,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <section class="card" id="card-system">
     <h2>Raspberry Pi</h2>
     <dl class="kv" id="sys"></dl>
+    <div class="actions power">
+      <button type="button" class="secondary" id="btn-reboot">Restart Pi</button>
+      <button type="button" class="danger" id="btn-poweroff">Shut down</button>
+    </div>
   </section>
 
   <section class="card span-2" id="card-settings">
@@ -777,6 +1201,64 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div id="dongles"></div>
   </section>
 
+  <section class="card span-3" id="card-wifi">
+    <div class="card-head">
+      <h2>Wi-Fi</h2>
+      <form id="country-form" class="row" novalidate>
+        <label class="inline" for="f-country">Country</label>
+        <input id="f-country" maxlength="2" size="3" placeholder="US" spellcheck="false" autocomplete="off">
+        <button class="ghost small" type="submit">Set</button>
+      </form>
+    </div>
+    <p id="wifi-missing" class="empty hidden"></p>
+    <div id="wifi-body">
+      <p id="wifi-warn" class="note hidden">You're connected to this page through Wi-Fi. Switching or removing the
+        current network may disconnect you. If the Pi doesn't come back, plug in an Ethernet cable.</p>
+      <div class="wifi-now" id="wifi-now"></div>
+      <div class="wifi-cols">
+        <div>
+          <h3>Saved networks</h3>
+          <div id="wifi-saved" class="list"></div>
+        </div>
+        <div>
+          <div class="row between">
+            <h3>Nearby networks</h3>
+            <button class="ghost small" id="btn-scan" type="button">Scan</button>
+          </div>
+          <div id="wifi-scan" class="list"><p class="muted">Press Scan to look for networks.</p></div>
+        </div>
+      </div>
+      <form id="wifi-form" class="wifi-form" novalidate autocomplete="off">
+        <h3 id="wifi-form-title">Add a network</h3>
+        <div class="grid">
+          <label>Network name (SSID)
+            <input id="w-ssid" spellcheck="false" maxlength="32">
+          </label>
+          <label>Password
+            <span class="pw">
+              <input id="w-pass" type="password" maxlength="64" autocomplete="new-password">
+              <button type="button" class="ghost small" id="w-show">Show</button>
+            </span>
+            <small id="w-pass-help">Leave empty for an open network. Stored as a hash, not in plain text.</small>
+          </label>
+          <label>Priority
+            <input id="w-prio" type="number" min="0" max="1000" value="0">
+            <small>Higher numbers are preferred when several saved networks are in range.</small>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="w-hidden">
+            <span><strong>Hidden network</strong> — the router doesn't broadcast its name.</span>
+          </label>
+        </div>
+        <p id="wifi-error" class="error hidden" role="alert"></p>
+        <div class="actions">
+          <button type="submit" id="btn-wifi-save">Save network</button>
+          <button type="button" class="ghost" id="btn-wifi-cancel">Clear</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
   <section class="card span-3" id="card-log">
     <div class="card-head">
       <h2>Log</h2>
@@ -791,6 +1273,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <footer class="muted">rtl-web <span id="ver"></span> · rtl_tcp has no password: keep the port on your own network.</footer>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="overlay" class="overlay hidden" role="alertdialog" aria-live="assertive">
+  <div><div class="spinner"></div><h2 id="overlay-title">Restarting…</h2><p id="overlay-text" class="muted"></p></div>
+</div>
 </body>
 </html>
 """
@@ -884,11 +1369,43 @@ footer{text-align:center;padding:8px 16px 28px}
   background:var(--fg);color:var(--bg);padding:11px 18px;border-radius:10px;font-weight:600;transition:.2s;max-width:90vw}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #toast.bad{background:var(--bad);color:#fff}
+h3{font-size:14px;margin:0 0 10px}
+.between{justify-content:space-between;margin-bottom:10px}.between h3{margin:0}
+.power{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+label.inline{font-size:13px;color:var(--muted)}
+#f-country{width:56px;padding:5px 8px;text-transform:uppercase;text-align:center}
+.note{background:var(--warn-soft);color:var(--warn);padding:10px 12px;border-radius:9px;font-size:13.5px;margin:0 0 14px}
+.wifi-now{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;margin-bottom:18px}
+.wifi-now strong{font-size:16px}
+.wifi-cols{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media (max-width:700px){.wifi-cols{grid-template-columns:1fr}}
+.list{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto}
+.net{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+.net.current{border-color:var(--ok);background:var(--ok-soft)}
+.net .name{flex:1;min-width:0}
+.net .name strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net .name span{font-size:12.5px;color:var(--muted)}
+.net .btns{display:flex;gap:6px;flex:none}
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:14px;flex:none}
+.bars i{width:4px;background:var(--line);border-radius:1px}
+.bars i:nth-child(1){height:4px}.bars i:nth-child(2){height:7px}.bars i:nth-child(3){height:10px}.bars i:nth-child(4){height:14px}
+.bars i.on{background:var(--accent)}
+.tag{font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--line);color:var(--fg);margin-left:6px}
+.net .name .tag{color:var(--fg)}.net .name .tag.ok{background:var(--ok);color:var(--card)}
+.wifi-form{margin-top:20px;padding-top:18px;border-top:1px solid var(--line)}
+.wifi-form .actions{margin-top:16px}
+.grid label.check{align-self:start}
+.pw{display:flex;gap:8px}.pw input{flex:1}
+.overlay{position:fixed;inset:0;background:color-mix(in srgb,var(--bg) 97%,transparent);display:flex;align-items:center;justify-content:center;text-align:center;z-index:10;padding:24px}
+.overlay h2{font-size:20px;text-transform:none;letter-spacing:0;color:var(--fg);margin:16px 0 6px}
+.spinner{width:42px;height:42px;margin:0 auto;border-radius:50%;border:4px solid var(--line);border-top-color:var(--accent);animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spinner{animation:none}}
 """
 
 APP_JS = r"""'use strict';
 const $ = (id) => document.getElementById(id);
-const state = { status: null, dirty: false, busy: false };
+const state = { status: null, dirty: false, busy: false, down: false, wifi: null, editing: null };
 
 async function api(path, body) {
   const opts = { headers: { 'X-RTL-Web': '1' } };
@@ -1051,7 +1568,7 @@ async function busy(fn) {
   try { await fn(); } finally {
     state.busy = false;
     document.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-    await refresh(); refreshLog();
+    await refresh(); refreshLog(); refreshWifi();
   }
 }
 
@@ -1105,10 +1622,228 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  refresh(true); refreshLog();
-  setInterval(() => { if (!state.busy) refresh(); }, 5000);
-  setInterval(() => { if ($('log-follow').checked && !state.busy) refreshLog(); }, 3000);
+  refresh(true); refreshLog(); refreshWifi();
+  setInterval(() => { if (!state.busy && !state.down) refresh(); }, 5000);
+  setInterval(() => { if ($('log-follow').checked && !state.busy && !state.down) refreshLog(); }, 3000);
+  setInterval(() => { if (!state.busy && !state.down) refreshWifi(); }, 10000);
+  setupWifi();
+  setupPower();
 });
+
+/* ---------------------------- Wi-Fi ---------------------------- */
+function bars(dbm) {
+  const n = dbm >= -55 ? 4 : dbm >= -65 ? 3 : dbm >= -75 ? 2 : 1;
+  const el = document.createElement('span'); el.className = 'bars';
+  el.title = dbm + ' dBm';
+  for (let i = 1; i <= 4; i++) { const b = document.createElement('i'); if (i <= n) b.className = 'on'; el.append(b); }
+  return el;
+}
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function smallBtn(label, cls, fn) {
+  const b = el('button', 'small ' + cls, label); b.type = 'button'; b.addEventListener('click', fn); return b;
+}
+
+function renderWifi(w) {
+  state.wifi = w;
+  const missing = $('wifi-missing');
+  if (!w.available || !w.wpa_cli) {
+    missing.textContent = !w.available ? 'No Wi-Fi adapter found on this Pi.'
+      : 'wpa_supplicant is not installed. Run install-rtl-web.sh again to set up Wi-Fi.';
+    missing.classList.remove('hidden');
+    $('wifi-body').classList.add('hidden'); $('country-form').classList.add('hidden');
+    return;
+  }
+  missing.classList.add('hidden');
+  $('wifi-body').classList.remove('hidden'); $('country-form').classList.remove('hidden');
+  if (document.activeElement !== $('f-country')) $('f-country').value = w.country || '';
+  $('wifi-warn').classList.toggle('hidden', !w.via_wifi);
+
+  const now = $('wifi-now'); now.replaceChildren();
+  const s = w.status || {};
+  if (!w.running) {
+    now.append(el('span', '', 'wpa_supplicant is not running on ' + w.iface + '. Saving a network will start it.'));
+  } else if (s.state === 'COMPLETED') {
+    if (s.signal != null) now.append(bars(s.signal));
+    const name = el('div'); name.append(el('strong', '', s.ssid || '(hidden)'));
+    now.append(name);
+    const bits = ['Connected', w.iface];
+    if (s.ip) bits.push(s.ip);
+    if (s.freq) bits.push(Number(s.freq) > 4900 ? '5 GHz' : '2.4 GHz');
+    if (s.signal != null) bits.push(s.signal + ' dBm');
+    now.append(el('span', 'muted', bits.join(' · ')));
+  } else {
+    now.append(el('span', '', 'Not connected (' + (s.state || 'unknown').toLowerCase().replace(/_/g, ' ') + ')'));
+  }
+
+  const saved = $('wifi-saved');
+  if (!w.networks.length) { saved.replaceChildren(el('p', 'muted', 'No saved networks yet.')); }
+  else {
+    const nets = [...w.networks].sort((a, b) => (b.current - a.current) || (b.priority - a.priority));
+    saved.replaceChildren(...nets.map((n) => {
+      const row = el('div', 'net' + (n.current ? ' current' : ''));
+      const name = el('div', 'name');
+      const t = el('strong', '', n.ssid || '(no name)');
+      if (n.current) t.append(el('span', 'tag ok', 'Connected'));
+      name.append(t, el('span', '', n.security + ' · priority ' + n.priority + (n.hidden ? ' · hidden' : '') + (n.disabled ? ' · disabled' : '')));
+      const btns = el('div', 'btns');
+      if (!n.current) btns.append(smallBtn('Connect', 'secondary', () => wifiConnect(n)));
+      btns.append(smallBtn('Edit', 'ghost', () => editNetwork(n)));
+      btns.append(smallBtn('Remove', 'danger', () => wifiRemove(n)));
+      row.append(name, btns); return row;
+    }));
+  }
+}
+
+async function refreshWifi() {
+  try { renderWifi(await api('/api/wifi')); } catch (e) { /* ignore */ }
+}
+
+function editNetwork(n) {
+  $('wifi-form-title').textContent = 'Edit "' + n.ssid + '"';
+  $('w-ssid').value = n.ssid; $('w-ssid').readOnly = true;
+  $('w-pass').value = '';
+  $('w-pass-help').textContent = 'Leave empty to keep the current password.';
+  $('w-prio').value = n.priority; $('w-hidden').checked = n.hidden;
+  state.editing = n;
+  $('wifi-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('w-pass').focus();
+}
+function resetWifiForm(ssid) {
+  state.editing = null;
+  $('wifi-form-title').textContent = 'Add a network';
+  $('w-ssid').readOnly = false; $('w-ssid').value = ssid || '';
+  $('w-pass').value = ''; $('w-prio').value = 0; $('w-hidden').checked = false;
+  $('w-pass-help').textContent = 'Leave empty for an open network. Stored as a hash, not in plain text.';
+  $('wifi-error').classList.add('hidden');
+}
+
+async function wifiConnect(n) {
+  if (state.wifi && state.wifi.via_wifi &&
+      !confirm('Switch the Pi to "' + n.ssid + '"? This page will disconnect, and you\'ll need to open it again at the Pi\'s new address.')) return;
+  busy(async () => {
+    try { toast((await api('/api/wifi/connect', { id: n.id })).message); setTimeout(refreshWifi, 6000); }
+    catch (e) { toast(e.message, true); }
+  });
+}
+async function wifiRemove(n) {
+  const warn = n.current ? '\n\nThe Pi is connected to this network right now and will disconnect from it.' : '';
+  if (!confirm('Remove saved network "' + n.ssid + '"?' + warn)) return;
+  busy(async () => {
+    try { toast((await api('/api/wifi/remove', { id: n.id })).message); if (state.editing && state.editing.id === n.id) resetWifiForm(); }
+    catch (e) { toast(e.message, true); }
+  });
+}
+
+function setupWifi() {
+  $('btn-scan').addEventListener('click', async () => {
+    const btn = $('btn-scan'); btn.disabled = true; btn.textContent = 'Scanning…';
+    try {
+      const r = await api('/api/wifi/scan', {});
+      const saved = new Set((state.wifi ? state.wifi.networks : []).map((n) => n.ssid));
+      const box = $('wifi-scan');
+      if (!r.results.length) box.replaceChildren(el('p', 'muted', 'No networks found.'));
+      else box.replaceChildren(...r.results.map((n) => {
+        const row = el('div', 'net');
+        const name = el('div', 'name');
+        const t = el('strong', '', n.ssid);
+        if (saved.has(n.ssid)) t.append(el('span', 'tag', 'Saved'));
+        name.append(t, el('span', '', n.security + ' · ' + n.band + ' · ' + n.signal + ' dBm'));
+        const btns = el('div', 'btns');
+        if (n.security === 'Enterprise' || n.security === 'WPA3' || n.security === 'WEP') {
+          btns.append(el('span', 'muted', 'Not supported'));
+        } else if (!saved.has(n.ssid)) {
+          btns.append(smallBtn('Add', 'secondary', () => {
+            resetWifiForm(n.ssid);
+            $('wifi-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+            (n.security === 'Open' ? $('btn-wifi-save') : $('w-pass')).focus();
+          }));
+        }
+        row.append(bars(n.signal), name, btns); return row;
+      }));
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; btn.textContent = 'Scan'; }
+  });
+
+  $('w-show').addEventListener('click', () => {
+    const p = $('w-pass'); const show = p.type === 'password';
+    p.type = show ? 'text' : 'password'; $('w-show').textContent = show ? 'Hide' : 'Show';
+  });
+  $('btn-wifi-cancel').addEventListener('click', () => resetWifiForm());
+
+  $('wifi-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const body = {
+      ssid: $('w-ssid').value, password: $('w-pass').value,
+      priority: $('w-prio').value, hidden: $('w-hidden').checked,
+      keep_password: !!state.editing && $('w-pass').value === '',
+    };
+    const err = $('wifi-error'); err.classList.add('hidden');
+    if (!body.ssid.trim()) { err.textContent = 'Enter the network name (SSID)'; err.classList.remove('hidden'); return; }
+    if (body.password && !body.keep_password && (body.password.length < 8 || body.password.length > 64)) {
+      err.textContent = 'Wi-Fi password must be 8-63 characters'; err.classList.remove('hidden'); return;
+    }
+    busy(async () => {
+      try { toast((await api('/api/wifi/network', body)).message); resetWifiForm(); setTimeout(refreshWifi, 5000); }
+      catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+    });
+  });
+
+  $('country-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(async () => {
+      try { toast((await api('/api/wifi/country', { country: $('f-country').value })).message); }
+      catch (ex) { toast(ex.message, true); }
+    });
+  });
+}
+
+/* ---------------------------- Power ---------------------------- */
+function showOverlay(title, text) {
+  $('overlay-title').textContent = title; $('overlay-text').textContent = text;
+  $('overlay').classList.remove('hidden');
+}
+
+async function waitForPi() {
+  const started = Date.now();
+  await new Promise((r) => setTimeout(r, 20000));
+  for (;;) {
+    try {
+      const res = await fetch('/api/status', { headers: { 'X-RTL-Web': '1' }, cache: 'no-store' });
+      if (res.ok) { location.reload(); return; }
+    } catch (e) { /* still down */ }
+    const secs = Math.round((Date.now() - started) / 1000);
+    $('overlay-text').textContent = 'Waiting for the Pi to come back… (' + secs + ' s). The page reloads by itself.';
+    if (secs > 240) {
+      $('overlay-text').textContent = 'The Pi hasn\'t come back after 4 minutes. Check its power and network, then reload this page.';
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+function setupPower() {
+  $('btn-reboot').addEventListener('click', async () => {
+    if (!confirm('Restart the Raspberry Pi?\n\nrtl_tcp and this page will be unavailable for about a minute.')) return;
+    try {
+      await api('/api/system', { action: 'reboot' });
+      state.down = true;
+      showOverlay('Restarting the Pi…', 'This usually takes about a minute.');
+      waitForPi();
+    } catch (e) { toast(e.message, true); }
+  });
+  $('btn-poweroff').addEventListener('click', async () => {
+    if (!confirm('Shut down the Raspberry Pi?\n\nYou\'ll need to unplug and replug its power to turn it back on.')) return;
+    try {
+      await api('/api/system', { action: 'poweroff' });
+      state.down = true;
+      showOverlay('Shutting down…', 'Wait until the Pi\'s green light stops blinking (about 20 seconds) before unplugging it.');
+    } catch (e) { toast(e.message, true); }
+  });
+}
 """
 
 
@@ -1150,7 +1885,7 @@ chmod 0755 "$APP_FILE"
 python3 -m py_compile "$APP_FILE" || die "The web app file looks damaged. Copy the installer again."
 ok "Web app installed"
 
-# ---------- 3. login ----------
+# ---------- 4. login ----------
 mkdir -p "$AUTH_DIR"
 chmod 0700 "$AUTH_DIR"
 if [ ! -s "$AUTH_DIR/auth" ] || [ "$RESET_PW" -eq 1 ]; then
@@ -1161,7 +1896,7 @@ else
     ok "Keeping the existing login (use --reset-password to change it)"
 fi
 
-# ---------- 4. OpenRC service ----------
+# ---------- 5. OpenRC service ----------
 cat > "$CONF_FILE" <<EOF
 # rtl-web settings - edit, then: rc-service rtl-web restart
 RTL_WEB_ADDRESS="${WEB_ADDR}"
@@ -1201,7 +1936,7 @@ else
     warn "rtl-web didn't start. Check: tail -n 30 /var/log/rtl-web.log"
 fi
 
-# ---------- 5. diskless save ----------
+# ---------- 6. diskless save ----------
 if is_diskless && command -v lbu >/dev/null 2>&1; then
     info "Diskless install: adding $APP_DIR to lbu and saving..."
     lbu include "$APP_DIR"

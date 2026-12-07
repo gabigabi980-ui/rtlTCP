@@ -4,6 +4,18 @@ Turn a Raspberry Pi running Alpine Linux and an RTL-SDR USB dongle into a networ
 
 Then you can connect from SDR++, SDR#, GQRX, SDRangel or any other app that supports `rtl_tcp`.
 
+![Web management page](screenshots/overview-light.png)
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Dark mode](screenshots/overview-dark.png) **Dark mode** follows your system setting | ![Phone](screenshots/mobile.png) **Phone layout** |
+| ![Settings](screenshots/settings.png) **Settings**, with an unsaved change | ![Wi-Fi](screenshots/wifi.png) **Wi-Fi**: saved networks and scan results |
+| ![Log](screenshots/log.png) **Live log** from rtl_tcp | ![Restart](screenshots/restart.png) **Restarting the Pi**: the page reloads by itself |
+
+*Screenshots use example data.*
+
 ## Features
 
 **rtl_tcp server**
